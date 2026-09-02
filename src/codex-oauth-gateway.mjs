@@ -27,6 +27,79 @@ const usageTracker = createUsageTracker({
   model: codexModel,
 });
 
+// Model route table: maps Claude Desktop model names -> upstream Codex model
+// (with an optional reasoning effort). Format is a JSON object:
+//   CLAUDE_MODEL_ROUTES='{"claude-opus-4-8":"gpt-5.6-sol:high","claude-sonnet-4-5":"gpt-5.6-terra:medium"}'
+// Value may be "codexModel" or "codexModel:effort". Requests whose model name is
+// not in the table fall back to the default codexModel / CODEX_REASONING_EFFORT.
+function parseModelRoutes(raw) {
+  const routes = new Map();
+  if (!raw) return routes;
+  try {
+    const parsed = typeof raw === "object" ? raw : JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return routes;
+    for (const [claudeName, spec] of Object.entries(parsed)) {
+      const parts = String(spec).split(":");
+      const model = (parts[0] || "").trim();
+      if (!model) continue;
+      const effort = (parts[1] || "").trim();
+      routes.set(claudeName, effort ? { model, effort } : { model });
+    }
+  } catch {
+    // ignore malformed route table
+  }
+  return routes;
+}
+
+const validReasoningEfforts = new Set([
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+function normalizeReasoningEffort(value) {
+  const effort = String(value || "").trim().toLowerCase();
+  if (effort === "minimal") return "low";
+  return validReasoningEfforts.has(effort) ? effort : "";
+}
+
+function normalizeClaudeModelName(value) {
+  return String(value || "").trim().replace(/\[1m\]$/i, "");
+}
+
+const modelRoutes = parseModelRoutes(process.env.CLAUDE_MODEL_ROUTES);
+const defaultEffort =
+  normalizeReasoningEffort(process.env.CODEX_REASONING_EFFORT) || "medium";
+
+function resolveRoute(claudeModelName) {
+  const requestedName = String(claudeModelName || "").trim();
+  const normalizedName = normalizeClaudeModelName(requestedName);
+  const hit = modelRoutes.get(requestedName) || modelRoutes.get(normalizedName);
+  if (hit) {
+    const routeEffort = normalizeReasoningEffort(hit.effort);
+    return {
+      model: hit.model,
+      effort: routeEffort || defaultEffort,
+      effortSource: routeEffort ? "route" : "default",
+    };
+  }
+  return { model: codexModel, effort: defaultEffort, effortSource: "default" };
+}
+
+function resolveReasoningEffort(anthropicPayload, route) {
+  const clientEffort = normalizeReasoningEffort(
+    anthropicPayload?.output_config?.effort,
+  );
+  if (clientEffort) return { effort: clientEffort, source: "client" };
+  return {
+    effort: normalizeReasoningEffort(route?.effort) || defaultEffort,
+    source: route?.effortSource || "default",
+  };
+}
+
 function homeDir() {
   const home = os.homedir() || process.env.HOME || process.env.USERPROFILE;
   if (!home) throw new Error("Could not determine the current user's home directory.");
@@ -518,9 +591,11 @@ function buildResponsesPayload(anthropicPayload, stream) {
   const input = messagesToResponsesInput(anthropicPayload.messages);
   if (!input.length) input.push({ role: "user", content: "" });
 
+  const route = resolveRoute(anthropicPayload.model);
+  const reasoning = resolveReasoningEffort(anthropicPayload, route);
   const tools = toolsToResponsesTools(anthropicPayload.tools);
   const body = {
-    model: codexModel,
+    model: route.model,
     instructions,
     input,
     store: false,
@@ -534,16 +609,21 @@ function buildResponsesPayload(anthropicPayload, stream) {
     body.parallel_tool_calls = true;
   }
 
-  const effort = (process.env.CODEX_REASONING_EFFORT || "medium").trim();
+  const effort = reasoning.effort;
   if (effort && effort !== "none") {
     body.reasoning = {
-      effort: effort === "minimal" ? "low" : effort,
+      effort,
       summary: "auto",
     };
     body.include = ["reasoning.encrypted_content"];
   }
 
-  return body;
+  return {
+    body,
+    route,
+    effort,
+    effortSource: reasoning.source,
+  };
 }
 
 function usageToAnthropic(usage) {
@@ -613,7 +693,7 @@ function extractToolCalls(responsePayload) {
   return calls;
 }
 
-function responsesToAnthropicMessage(responsePayload) {
+function responsesToAnthropicMessage(responsePayload, requestedModel) {
   const text = extractResponseText(responsePayload);
   const toolCalls = extractToolCalls(responsePayload);
   const content = [];
@@ -632,7 +712,7 @@ function responsesToAnthropicMessage(responsePayload) {
     id: responsePayload?.id || `msg_${crypto.randomUUID().replace(/-/g, "")}`,
     type: "message",
     role: "assistant",
-    model: routeModel,
+    model: String(requestedModel || routeModel || "").trim() || routeModel,
     content,
     stop_reason: toolCalls.length ? "tool_use" : "end_turn",
     stop_sequence: null,
@@ -677,7 +757,7 @@ function writeSse(res, event, data) {
 }
 
 class AnthropicStreamWriter {
-  constructor(res) {
+  constructor(res, requestedModel) {
     this.res = res;
     this.messageId = `msg_${crypto.randomUUID().replace(/-/g, "")}`;
     this.nextIndex = 0;
@@ -686,6 +766,7 @@ class AnthropicStreamWriter {
     this.started = false;
     this.textChars = 0;
     this.toolCalls = 0;
+    this.requestedModel = String(requestedModel || routeModel || "").trim() || routeModel;
   }
 
   start() {
@@ -697,7 +778,7 @@ class AnthropicStreamWriter {
         id: this.messageId,
         type: "message",
         role: "assistant",
-        model: routeModel,
+        model: this.requestedModel,
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -837,16 +918,18 @@ async function* parseSseStream(webStream) {
   }
 }
 
-async function streamResponsesAsAnthropic(upstream, res) {
+async function streamResponsesAsAnthropic(upstream, res, requestedModel) {
+  const streamModel = String(requestedModel || routeModel || "").trim() || routeModel;
+  const streamRoute = resolveRoute(streamModel);
   res.writeHead(upstream.status, {
     "content-type": "text/event-stream; charset=utf-8",
     "cache-control": "no-cache, no-transform",
     connection: "keep-alive",
     "x-claude-desktop-shim-provider": "codex-oauth",
-    "x-claude-desktop-shim-model": codexModel,
+    "x-claude-desktop-shim-model": streamRoute.model,
   });
 
-  const writer = new AnthropicStreamWriter(res);
+  const writer = new AnthropicStreamWriter(res, streamModel);
   let usage;
   let status;
 
@@ -973,9 +1056,16 @@ async function handleMessages(req, res) {
   const clientWantsStream = payload.stream !== false;
   const upstreamStream = true;
   const requestId = crypto.randomUUID();
-  const upstreamPayload = buildResponsesPayload(payload, upstreamStream);
+  const requestedModel = String(payload?.model || "").trim() || routeModel;
+  const built = buildResponsesPayload(payload, upstreamStream);
+  const upstreamPayload = built.body;
+  const route = built.route;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
+
+  console.error(
+    `Codex route: ${requestedModel} -> ${route.model}; effort=${built.effort} source=${built.effortSource}`,
+  );
 
   try {
     const upstream = await fetch(`${codexBaseUrl}/responses`, {
@@ -996,15 +1086,15 @@ async function handleMessages(req, res) {
     }
 
     if (clientWantsStream) {
-      await streamResponsesAsAnthropic(upstream, res);
+      await streamResponsesAsAnthropic(upstream, res, requestedModel);
       return;
     }
 
     const responsePayload = await consumeResponsesStream(upstream.body);
-    usageTracker.record(responsePayload.usage, { model: codexModel });
-    const out = responsesToAnthropicMessage(responsePayload);
+    usageTracker.record(responsePayload.usage, { model: route.model });
+    const out = responsesToAnthropicMessage(responsePayload, requestedModel);
     res.setHeader("x-claude-desktop-shim-provider", "codex-oauth");
-    res.setHeader("x-claude-desktop-shim-model", codexModel);
+    res.setHeader("x-claude-desktop-shim-model", route.model);
     json(res, 200, out);
   } catch (error) {
     if (!res.headersSent) {
@@ -1028,19 +1118,30 @@ async function handleMessages(req, res) {
 }
 
 function handleModels(res) {
+  const entries = [];
+  if (modelRoutes.size > 0) {
+    for (const [claudeName, route] of modelRoutes) {
+      entries.push({
+        id: claudeName,
+        type: "model",
+        display_name: `${claudeName} route via Codex OAuth (${route.model}${route.effort ? `, ${route.effort}` : ""})`,
+        created_at: 0,
+      });
+    }
+  } else {
+    entries.push({
+      id: routeModel,
+      type: "model",
+      display_name: `${routeModel} route via Codex OAuth (${codexModel})`,
+      created_at: 0,
+    });
+  }
   json(res, 200, {
     object: "list",
-    data: [
-      {
-        id: routeModel,
-        type: "model",
-        display_name: `${routeModel} route via Codex OAuth (${codexModel})`,
-        created_at: 0,
-      },
-    ],
+    data: entries,
     has_more: false,
-    first_id: routeModel,
-    last_id: routeModel,
+    first_id: entries[0]?.id || routeModel,
+    last_id: entries[entries.length - 1]?.id || routeModel,
   });
 }
 
@@ -1076,6 +1177,8 @@ const server = http.createServer(async (req, res) => {
       routeModel,
       codexModel,
       codexBaseUrl,
+      modelRoutes: modelRoutes.size ? [...modelRoutes.entries()].map(([k, v]) => ({ [k]: v })) : [],
+      defaultEffort,
       hasAuth: Boolean(authSource),
       authSource: authSource ? authSource.replace(homeDir(), "~") : "",
       usage: usageTracker.snapshot(),
